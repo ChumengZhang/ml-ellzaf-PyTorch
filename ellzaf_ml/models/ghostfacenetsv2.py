@@ -196,10 +196,9 @@ class GhostBottleneckV2(nn.Module):
    
 class GhostFaceNetsV2(nn.Module):
     def __init__(self, cfgs=None, image_size=256, num_classes=1000, width=1.0, channels=3, dropout=0.2, block=GhostBottleneckV2,
-                 add_pointwise_conv=False, bn_momentum=0.9, bn_epsilon=1e-5, num_classes=None, channels=3,
-                 init_kaiming=True, args=None):
+                 add_pointwise_conv=False, bn_momentum=0.9, bn_epsilon=1e-5, init_kaiming=True, args=None):
         super(GhostFaceNetsV2, self).__init__()
-        if cfgs = None:
+        if cfgs == None:
             self.cfgs =  [
                 # k, t, c, SE, s 
                 [[3,  16,  16, 0, 1]],
@@ -271,9 +270,9 @@ class GhostFaceNetsV2(nn.Module):
                     negative_slope = 0.25  # Default value for PReLU in PyTorch, change it if you use custom value
                     m.weight.data.normal_(0, math.sqrt(2. / (fan_in * (1 + negative_slope ** 2))))
                 if m.bias is not None:
-                    init.zeros_(m.bias)
-            if isinstance(module, nn.BatchNorm2d):
-                module.momentum, module.eps = bn_momentum, bn_epsilon
+                    nn.init.zeros_(m.bias)
+            if isinstance(m, nn.BatchNorm2d):
+                m.momentum, m.eps = bn_momentum, bn_epsilon
 
     def forward(self, x):
         x = self.conv_stem(x)
