@@ -35,6 +35,9 @@ class SpectralGatingNetwork(nn.Module):
 
     def forward(self, x, spatial_size=None):
 
+        cls_token = x[:, :1, :]  # Shape: [B, 1, C]
+        x = x[:, 1:, :]  # Exclude cls token, shape becomes [B, N-1, C]
+        
         B, N, C = x.shape
 
         if spatial_size is None:
@@ -52,6 +55,8 @@ class SpectralGatingNetwork(nn.Module):
         x = torch.fft.irfft2(x, s=(a, b), dim=(1, 2), norm='ortho')
 
         x = x.reshape(B, N, C)
+
+        x = torch.cat([cls_token, x], dim=1)
 
         return x
 
@@ -143,18 +148,16 @@ class Attention(nn.Module):
 
 
 class Block(nn.Module):
-
-    def __init__(self, dim, num_heads, mlp_ratio=4., qkv_bias=False, qk_scale=None, drop=0., attn_drop=0.,
-                 drop_path=0., init_values=None, act_layer=nn.GELU, norm_layer=nn.LayerNorm,
+    def __init__(self, h, w, dim, num_heads, mlp_ratio=4., qkv_bias=False, qk_scale=None, drop=0., attn_drop=0.,
+                 drop_path=0., add_spect=True, init_values=None, act_layer=nn.GELU, norm_layer=nn.LayerNorm,
                  window_size=None, attn_head_dim=None):
         super().__init__()
         self.norm1 = norm_layer(dim)
+        self.add_spect = add_spect
         self.attn = Attention(
             dim, num_heads=num_heads, qkv_bias=qkv_bias, qk_scale=qk_scale,
             attn_drop=attn_drop, proj_drop=drop, window_size=window_size, attn_head_dim=attn_head_dim)
-        self.spect = SpectralGatingNetwork(
-            dim, 14, 8 # h = image_size // patch_size , w = h // 2 + 1
-        )
+        self.spect = SpectralGatingNetwork(dim, h, w)
         self.normspect = norm_layer(dim)
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
@@ -163,23 +166,32 @@ class Block(nn.Module):
 
         if init_values is not None:
             self.gamma_1 = nn.Parameter(init_values * torch.ones((dim)),requires_grad=True)
-            self.gamma_2 = nn.Parameter(init_values * torch.ones((dim)),requires_grad=True)
+            if add_spect:
+                self.gamma_2 = nn.Parameter(init_values * torch.ones((dim)),requires_grad=True)
+            else:
+                self.gamma_2 = None
+            self.gamma_3 = nn.Parameter(init_values * torch.ones((dim)),requires_grad=True)
         else:
-            self.gamma_1, self.gamma_2 = None, None
+            self.gamma_1, self.gamma_2, self.gamma_3 = None, None, None
 
     def forward(self, x, rel_pos_bias=None):
         if self.gamma_1 is None:
-            x = x + self.drop_path(self.attn(self.norm1(x), rel_pos_bias=rel_pos_bias)) + self.drop_path(self.spect(self.normspect(x)))
+            if self.add_spect:
+                x = x + self.drop_path(self.attn(self.norm1(x), rel_pos_bias=rel_pos_bias)) + self.drop_path(self.spect(self.normspect(x)))
+            else:
+                x = x + self.drop_path(self.attn(self.norm1(x), rel_pos_bias=rel_pos_bias))
             x = x + self.drop_path(self.mlp(self.norm2(x)))
         else:
-            x = x + self.drop_path(self.gamma_1 * self.attn(self.norm1(x), rel_pos_bias=rel_pos_bias))
-            x = x + self.drop_path(self.gamma_2 * self.mlp(self.norm2(x)))
+            if self.add_spect:
+                x = x + self.drop_path(self.gamma_1 * self.attn(self.norm1(x), rel_pos_bias=rel_pos_bias)) + self.drop_path(self.gamma_2 * self.drop_path(self.spect(self.normspect(x))))
+            else:
+                x = x + self.drop_path(self.gamma_1 * self.attn(self.norm1(x), rel_pos_bias=rel_pos_bias))
+            x = x + self.drop_path(self.gamma_3 * self.mlp(self.norm2(x)))
+            x = x + self.drop_path(self.mlp(self.norm2(x)))
         return x
 
 
 class PatchEmbed(nn.Module):
-    """ Image to Patch Embedding
-    """
     def __init__(self, img_size=224, patch_size=16, in_chans=3, embed_dim=768):
         super().__init__()
         img_size = to_2tuple(img_size)
@@ -239,11 +251,9 @@ class RelativePositionBias(nn.Module):
 
 
 class ViTSpectral(nn.Module):
-    """ Vision Transformer with support for patch or hybrid CNN input stage
-    """
     def __init__(self, img_size=224, patch_size=16, in_chans=3, num_classes=1000, embed_dim=768, depth=12,
                  num_heads=12, mlp_ratio=4., qkv_bias=False, qk_scale=None, drop_rate=0., attn_drop_rate=0.,
-                 drop_path_rate=0., norm_layer=nn.LayerNorm, init_values=None,
+                 drop_path_rate=0., norm_layer=nn.LayerNorm, init_values=None, add_spect=True
                  use_abs_pos_emb=True, use_rel_pos_bias=False, use_shared_rel_pos_bias=False,
                  use_mean_pooling=True, init_scale=0.001, return_feat=False):
         super().__init__()
@@ -252,6 +262,8 @@ class ViTSpectral(nn.Module):
         self.patch_size = patch_size
         self.in_chans = in_chans
         self.return_feat = return_feat
+        self.h = img_size // patch_size
+        self.w = self.h // 2 + 1
 
         self.patch_embed = PatchEmbed(
             img_size=img_size, patch_size=patch_size, in_chans=in_chans, embed_dim=embed_dim)
@@ -273,8 +285,8 @@ class ViTSpectral(nn.Module):
         self.use_rel_pos_bias = use_rel_pos_bias
         self.blocks = nn.ModuleList([
             Block(
-                dim=embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
-                drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer,
+                self.h, self.w, dim=embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
+                drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, add_spect = add_spect,
                 init_values=init_values, window_size=self.patch_embed.patch_shape if use_rel_pos_bias else None)
             for i in range(depth)])
         self.norm = nn.Identity() if use_mean_pooling else norm_layer(embed_dim)
